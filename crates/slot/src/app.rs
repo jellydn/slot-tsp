@@ -2752,6 +2752,7 @@ impl App {
                 QuickRow::FastForwardSound,
                 QuickRow::Rewind,
                 QuickRow::Shader,
+                QuickRow::ColourCorrection,
             ]);
         }
         if !self.left_stick {
@@ -6145,6 +6146,21 @@ impl App {
             Action::PowerOff => return,
             _ => {}
         }
+        // Kid mode always allows volume; it keeps its own brightness rules.
+        let level_key = matches!(
+            action,
+            Action::VolumeUp | Action::VolumeDown | Action::MuteToggle
+        ) || (!self.kid_locked()
+            && matches!(
+                action,
+                Action::BrightnessUp
+                    | Action::BrightnessDown
+                    | Action::BlueLightUp
+                    | Action::BlueLightDown
+            ));
+        if level_key && self.adjust(action) {
+            return;
+        }
         if matches!(self.phase, Phase::SetClock { .. }) && self.kid_locked() {
             if matches!(action, Action::GbaDown(Btn::A | Btn::B)) {
                 self.confirm_clock();
@@ -6183,18 +6199,7 @@ impl App {
         if self.invite.is_some() {
             return self.invite_input(action);
         }
-        let server_adjusts = matches!(
-            action,
-            Action::VolumeUp
-                | Action::VolumeDown
-                | Action::MuteToggle
-                | Action::BrightnessUp
-                | Action::BrightnessDown
-        );
-        let adjusts = self.fetch_art.is_some()
-            || self.studio.is_some()
-            || (self.server.is_some() && server_adjusts);
-        if adjusts && self.adjust(action) {
+        if (self.fetch_art.is_some() || self.studio.is_some()) && self.adjust(action) {
             return;
         }
         if self.fetch_art.is_some() {
@@ -7227,7 +7232,7 @@ impl App {
             let row = match self.playing_platform() {
                 Platform::Gba | Platform::Gbav => QuickRow::GbaColourCorrection,
                 #[cfg(feature = "nds")]
-                Platform::Nds => QuickRow::GbaColourCorrection,
+                Platform::Nds => return true,
                 Platform::Gb => QuickRow::GbColourCorrection,
                 Platform::Gbc => QuickRow::GbcColourCorrection,
             };
@@ -13270,45 +13275,13 @@ impl App {
         else {
             return;
         };
-        let (scale, well) = match scene.cart.platform {
-            Platform::Gba | Platform::Gbav => (
-                1.0,
-                [
-                    slot_ui::LABEL_X,
-                    slot_ui::LABEL_Y,
-                    slot_ui::LABEL_W,
-                    slot_ui::LABEL_H,
-                ],
-            ),
-            #[cfg(feature = "nds")]
-            Platform::Nds => (
-                1.0,
-                [
-                    slot_ui::DS_LABEL_X,
-                    slot_ui::DS_LABEL_Y,
-                    slot_ui::DS_LABEL_W,
-                    slot_ui::DS_LABEL_H,
-                ],
-            ),
-            Platform::Gb => (
-                0.72,
-                [
-                    slot_ui::GB_LABEL_X,
-                    slot_ui::GB_LABEL_Y,
-                    slot_ui::GB_LABEL_W,
-                    slot_ui::GB_LABEL_H,
-                ],
-            ),
-            Platform::Gbc => (
-                0.72,
-                [
-                    slot_ui::GBC_LABEL_X,
-                    slot_ui::GBC_LABEL_Y,
-                    slot_ui::GBC_LABEL_W,
-                    slot_ui::GBC_LABEL_H,
-                ],
-            ),
+        let Some(cart) = self
+            .carts()
+            .find(|c| c.platform == scene.cart.platform && c.stem == scene.cart.stem)
+        else {
+            return;
         };
+        let (scale, well) = crate::studio_view::peel_well(cart);
         let (fw, fh) = (tex.w as f32, tex.h as f32);
         let (w, h) = (fw * scale, fh * scale);
         let x = ((self.canvas().w - w) / 2.0).floor();
