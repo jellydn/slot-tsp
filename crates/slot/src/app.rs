@@ -628,8 +628,15 @@ const UPDATE_HOLD_MS: Millis = 300;
 const UPDATE_SWAP_PAUSE_MS: Millis = 1000;
 const UPDATE_BLINK_MS: Millis = 400;
 
+struct GameRemoval {
+    cart: Cart,
+    confirm: bool,
+    error: Option<String>,
+}
+
 pub struct App {
     phase: Phase,
+    performance: bool,
     shelves: Vec<(Rack, Shelf)>,
     collections: Vec<Collection>,
     shelf_at: usize,
@@ -693,17 +700,21 @@ pub struct App {
     power_requested: bool,
     relaunching: bool,
     stock_power_owned: bool,
+    stock_controls_owned: bool,
     repairing: bool,
     repair_prompt: bool,
     reset_prompt: Option<QuickRow>,
     reset_faces: Vec<(TexId, u32, u32)>,
     delete_prompt: bool,
     delete_faces: Vec<(TexId, u32, u32)>,
+    game_removal: Option<GameRemoval>,
+    game_removal_faces: Vec<(TexId, u32, u32)>,
     act_at: Millis,
     root: Option<PathBuf>,
     state: SlotState,
     left_stick: bool,
     controls: Controls,
+    pub(crate) input_test: Option<crate::input::test_screen::InputTest>,
     capture: Option<BindCapture>,
     plugged_face: Option<TexId>,
     binding_faces: HashMap<String, [(TexId, u32, u32); 2]>,
@@ -716,6 +727,9 @@ pub struct App {
     palette_live: bool,
     palette_pending: Option<GbColors>,
     sunlight_manual: Option<u8>,
+    ps_disc: u32,
+    ps_discs: u32,
+    disc_pending: Option<u32>,
     link_player: Option<u8>,
     join_target: Option<HostAp>,
     ble: Box<dyn Ble>,
@@ -766,8 +780,8 @@ pub struct App {
     kid_icon_faces: Option<[(TexId, u32, u32); 2]>,
     pub romm: crate::romm::RommConf,
     quick_palette_faces: Option<[(TexId, u32, u32); 2]>,
-    quick_bezel_faces: [Option<[(TexId, u32, u32); 2]>; 3],
-    quick_overlay_faces: [Option<[(TexId, u32, u32); 2]>; 4],
+    quick_bezel_faces: [Option<[(TexId, u32, u32); 2]>; 5],
+    quick_overlay_faces: [Option<[(TexId, u32, u32); 2]>; 6],
     overlay_cache: std::sync::Mutex<Vec<OverlayScan>>,
     game_bezel: Option<TexId>,
     bezel_column: Vec<u8>,
@@ -852,6 +866,7 @@ pub struct App {
     library_request: u64,
     library_busy: bool,
     library_status: String,
+    library_progress: Option<crate::romm::api::DownloadProgress>,
     fetch_art: Option<FetchArt>,
     wifi_held: bool,
     wifi_boot_blocked: bool,
@@ -1081,6 +1096,7 @@ impl App {
             library_request: 0,
             library_busy: false,
             library_status: String::new(),
+            library_progress: None,
             pair_screen: PairScreen::Starting,
             pair_faces: None,
             fetch_art: None,
@@ -1179,6 +1195,7 @@ impl App {
             shot_tick_face: None,
             delete_shot_text: None,
             phase: Phase::Shelf,
+            performance: false,
             shelves,
             collections: Vec::new(),
             shelf_at,
@@ -1242,17 +1259,21 @@ impl App {
             power_requested: false,
             relaunching: false,
             stock_power_owned: false,
+            stock_controls_owned: false,
             repairing: false,
             repair_prompt: false,
             reset_prompt: None,
             reset_faces: Vec::new(),
             delete_prompt: false,
             delete_faces: Vec::new(),
+            game_removal: None,
+            game_removal_faces: Vec::new(),
             act_at: 0,
             root: None,
             state: SlotState::default(),
             left_stick: false,
             controls: Controls::default(),
+            input_test: None,
             capture: None,
             plugged_face: None,
             binding_faces: HashMap::new(),
@@ -1265,6 +1286,9 @@ impl App {
             palette_live: false,
             palette_pending: None,
             sunlight_manual: None,
+            ps_disc: 0,
+            ps_discs: 0,
+            disc_pending: None,
             link_player: None,
             join_target: None,
             ble: crate::ble::ble(),
@@ -1315,8 +1339,8 @@ impl App {
             kid_icon_faces: None,
             romm: crate::romm::RommConf::default(),
             quick_palette_faces: None,
-            quick_bezel_faces: [None, None, None],
-            quick_overlay_faces: [None; 4],
+            quick_bezel_faces: [None; 5],
+            quick_overlay_faces: [None; 6],
             overlay_cache: std::sync::Mutex::new(Vec::new()),
             game_bezel: None,
             bezel_column: Vec::new(),
@@ -2721,9 +2745,15 @@ impl App {
         self.in_game_menu
     }
 
+    pub fn performance(&self) -> bool {
+        self.performance
+    }
+
     pub fn in_game_hidden(&self) -> Vec<QuickRow> {
-        let no_bezel = self.playing_platform().hardware() == Platform::Gba && !self.framed_panel();
-        let mut hidden = Vec::new();
+        let no_bezel = self.playing_platform().hardware() == Platform::Gba
+            && !self.framed_panel()
+            && !slot_gfx::wide(self.panel);
+        let mut hidden = self.platform_hidden();
         if !self.palette_live {
             hidden.push(QuickRow::Palette);
         }
@@ -2742,9 +2772,6 @@ impl App {
         if self.single_cart() {
             hidden.push(QuickRow::ExitGame);
         }
-        if self.playing_platform().hardware() != Platform::Gba {
-            hidden.extend([QuickRow::GameL, QuickRow::GameR]);
-        }
         #[cfg(feature = "nds")]
         if self.playing_platform() == Platform::Nds {
             hidden.extend([
@@ -2758,7 +2785,7 @@ impl App {
         if !self.left_stick {
             hidden.push(QuickRow::LeftStick);
         }
-        if !self.has_states || self.link_active() {
+        if !self.has_states || self.link_active() || !self.supports_states() {
             hidden.push(QuickRow::States);
         }
         if !self.has_shots || self.link_active() {
@@ -2880,7 +2907,22 @@ impl App {
     }
 
     pub fn quick_value(&self, row: QuickRow) -> Option<QuickValue> {
+        if self.playing_platform().native()
+            && matches!(
+                row,
+                QuickRow::Shader | QuickRow::ColourCorrection | QuickRow::Scale
+            )
+        {
+            return None;
+        }
         match row {
+            QuickRow::Performance => Some(QuickValue::flag(self.performance)),
+            QuickRow::PsController => Some(if self.state.ps_dualshock {
+                QuickValue::DualShock
+            } else {
+                QuickValue::Digital
+            }),
+            QuickRow::PsDisc => Some(QuickValue::level((self.ps_disc + 1).min(15) as u8)),
             QuickRow::Shader
             | QuickRow::ColourCorrection
             | QuickRow::PlayBrightness
@@ -2901,6 +2943,14 @@ impl App {
             QuickRow::GbcBlending => Some(blending_value(self.state.blending_gbc)),
             QuickRow::GbBlending => Some(blending_value(self.state.blending_gb)),
             QuickRow::Blending => Some(blending_value(self.blending_in_play())),
+            QuickRow::Brightness if self.stock_controls_owned => Some(
+                self.power
+                    .as_ref()
+                    .and_then(Power::backlight_step)
+                    .map_or(QuickValue::Unavailable, |step| {
+                        QuickValue::level(step.saturating_sub(1))
+                    }),
+            ),
             QuickRow::Brightness => Some(QuickValue::level(self.brightness_level())),
             QuickRow::BlueLight => Some(match self.state.blue_light {
                 0 => QuickValue::Off,
@@ -2929,9 +2979,17 @@ impl App {
             QuickRow::GbcShader => Some(shader_value(self.state.shader_gbc)),
             QuickRow::Rumble => Some(QuickValue::flag(self.state.rumble)),
             QuickRow::LeftStick => Some(QuickValue::flag(self.state.left_stick_dpad)),
+            QuickRow::Rewind if self.playing_platform() == Platform::Pico8 => {
+                Some(QuickValue::Unavailable)
+            }
+            QuickRow::ResumeInsert | QuickRow::ResumePowerOn | QuickRow::Rewind
+                if !self.supports_states() =>
+            {
+                Some(QuickValue::Unavailable)
+            }
+            QuickRow::Rewind => Some(QuickValue::flag(self.records_rewind())),
             QuickRow::ResumeInsert => Some(QuickValue::flag(self.state.resume_insert)),
             QuickRow::ResumePowerOn => Some(QuickValue::flag(self.state.resume_power_on)),
-            QuickRow::Rewind => Some(QuickValue::flag(self.state.rewind)),
             QuickRow::Recents => Some(if self.state.show_recents {
                 QuickValue::Show
             } else {
@@ -3018,6 +3076,12 @@ impl App {
             | QuickRow::ScreenGba
             | QuickRow::ScreenGbc
             | QuickRow::ScreenGb
+            | QuickRow::Developer
+            | QuickRow::PlayDeveloper
+            | QuickRow::ScreenPs
+            | QuickRow::ScreenPico8
+            | QuickRow::PsBezel
+            | QuickRow::Pico8Bezel
             | QuickRow::GbBezel
             | QuickRow::GbcBezel
             | QuickRow::GbaOverlay
@@ -3048,6 +3112,10 @@ impl App {
             | QuickRow::GameR
             | QuickRow::GameTurboA
             | QuickRow::GameTurboB
+            | QuickRow::GameX
+            | QuickRow::GameY
+            | QuickRow::GameL2
+            | QuickRow::GameR2
             | QuickRow::ScSave
             | QuickRow::ScLoad
             | QuickRow::ScScreenshot
@@ -3069,8 +3137,9 @@ impl App {
             | QuickRow::ScGuide
             | QuickRow::Controls
             | QuickRow::ControlsShelf
-            | QuickRow::ControlsCollections
-            | QuickRow::ControlsInGame => None,
+            | QuickRow::ControlsInGame
+            | QuickRow::InputTest => None,
+            QuickRow::ControlsCollections => None,
             #[cfg(feature = "nds")]
             QuickRow::FetchBoxArt => None,
         }
@@ -3323,7 +3392,10 @@ impl App {
     }
 
     pub fn bezel_files(&self, platform: Platform) -> Vec<String> {
-        match platform.hardware() == Platform::Gba && !self.framed_panel() {
+        match platform.hardware() == Platform::Gba
+            && !self.framed_panel()
+            && !slot_gfx::wide(self.panel)
+        {
             true => Vec::new(),
             false => self
                 .root()
@@ -3334,10 +3406,10 @@ impl App {
 
     fn bezel_choices(&self, platform: Platform) -> Vec<BezelPick> {
         let mut choices = vec![BezelPick::None];
-        if platform.hardware() != Platform::Gba {
+        if platform.hardware() != Platform::Gba || slot_gfx::wide(self.panel) {
             choices.push(BezelPick::Default);
         }
-        if self.framed_panel() {
+        if self.framed_panel() && !platform.native() {
             choices.push(BezelPick::Ags102);
         }
         let scale = self.resolved_scale(platform);
@@ -3357,6 +3429,8 @@ impl App {
             Platform::Nds => &mut self.state.bezel_gba,
             Platform::Gb => &mut self.state.bezel_gb,
             Platform::Gbc => &mut self.state.bezel_gbc,
+            Platform::Ps => &mut self.state.bezel_ps,
+            Platform::Pico8 => &mut self.state.bezel_pico8,
         }
     }
 
@@ -3367,6 +3441,8 @@ impl App {
             Platform::Nds => &self.state.bezel_gba,
             Platform::Gb => &self.state.bezel_gb,
             Platform::Gbc => &self.state.bezel_gbc,
+            Platform::Ps => &self.state.bezel_ps,
+            Platform::Pico8 => &self.state.bezel_pico8,
         };
         let choices = self.bezel_choices(platform);
         if choices.contains(pick) {
@@ -3389,6 +3465,9 @@ impl App {
     }
 
     pub fn overlay_entries(&self, platform: Platform) -> Vec<slot_store::OverlayEntry> {
+        if platform.native() {
+            return Vec::new();
+        }
         let frame = self.overlay_frame();
         let Some(root) = self.root() else {
             return Vec::new();
@@ -3416,14 +3495,15 @@ impl App {
         entries
     }
 
-    fn overlay_pick(&mut self, platform: Platform) -> &mut Option<String> {
-        match platform {
+    fn overlay_pick(&mut self, platform: Platform) -> Option<&mut Option<String>> {
+        Some(match platform {
             Platform::Gba | Platform::Gbav => &mut self.state.overlay_gba,
             #[cfg(feature = "nds")]
             Platform::Nds => &mut self.state.overlay_nds,
             Platform::Gb => &mut self.state.overlay_gb,
             Platform::Gbc => &mut self.state.overlay_gbc,
-        }
+            Platform::Ps | Platform::Pico8 => return None,
+        })
     }
 
     pub fn resolved_overlay(&self, platform: Platform) -> Option<slot_store::OverlayEntry> {
@@ -3433,6 +3513,7 @@ impl App {
             Platform::Nds => &self.state.overlay_nds,
             Platform::Gb => &self.state.overlay_gb,
             Platform::Gbc => &self.state.overlay_gbc,
+            Platform::Ps | Platform::Pico8 => return None,
         };
         let name = pick.as_deref()?;
         self.overlay_entries(platform)
@@ -3455,7 +3536,10 @@ impl App {
         let now = self.resolved_overlay(platform).map(|e| e.name);
         let at = choices.iter().position(|c| *c == now).unwrap_or(0);
         let n = choices.len();
-        *self.overlay_pick(platform) = choices[if right {
+        let Some(pick) = self.overlay_pick(platform) else {
+            return;
+        };
+        *pick = choices[if right {
             (at + 1) % n
         } else {
             (at + n - 1) % n
@@ -3537,6 +3621,11 @@ impl App {
     }
 
     pub fn bezel_art(&self) -> Option<BezelArt> {
+        if self.playing_platform().native()
+            || (self.playing_platform().hardware() == Platform::Gba && slot_gfx::wide(self.panel))
+        {
+            return Some(BezelArt::Default);
+        }
         if self.picture_fills() || self.table_panel() {
             return None;
         }
@@ -3775,7 +3864,7 @@ impl App {
             self.state.wallpaper,
             WallpaperPick::File(_) | WallpaperPick::Random | WallpaperPick::Shelf
         );
-        let mut hidden = Vec::new();
+        let mut hidden = self.platform_hidden();
         if !self.stock_power_owned {
             hidden.push(QuickRow::DeviceSettings);
         }
@@ -3788,7 +3877,7 @@ impl App {
         if !own {
             hidden.push(QuickRow::WallpaperTint);
         }
-        if !self.framed_panel() {
+        if !self.framed_panel() && !slot_gfx::wide(self.panel) {
             hidden.push(QuickRow::GbaBezel);
         }
         for (row, platform) in [
@@ -3841,6 +3930,41 @@ impl App {
         }
         if self.romm.protocol == crate::romm::Protocol::Http {
             hidden.push(QuickRow::RommSelfSigned);
+        }
+        hidden
+    }
+
+    fn platform_hidden(&self) -> Vec<QuickRow> {
+        let platform = self.playing_platform();
+        let mut hidden: Vec<_> = QuickRow::CONTROLS
+            .into_iter()
+            .filter(|row| {
+                row.game_button()
+                    .is_some_and(|g| !GameButton::of(platform).contains(&g))
+            })
+            .collect();
+        if platform != Platform::Ps {
+            hidden.push(QuickRow::PsController);
+        }
+        if platform != Platform::Ps || self.ps_discs < 2 {
+            hidden.push(QuickRow::PsDisc);
+        }
+        if platform.native() {
+            hidden.extend([
+                QuickRow::Shader,
+                QuickRow::ColourCorrection,
+                QuickRow::Palette,
+                QuickRow::Blending,
+                QuickRow::Scale,
+                QuickRow::Stretch,
+            ]);
+            if platform != Platform::Ps || self.ps_controller() == slot_retro::Controller::DualShock
+            {
+                hidden.push(QuickRow::LeftStick);
+            }
+        }
+        if platform == Platform::Pico8 {
+            hidden.extend([QuickRow::Rewind, QuickRow::ScRewind]);
         }
         hidden
     }
@@ -4201,6 +4325,7 @@ impl App {
             Platform::Nds => self.state.scale_gba,
             Platform::Gb => self.state.scale_gb,
             Platform::Gbc => self.state.scale_gbc,
+            Platform::Ps | Platform::Pico8 => Scale::default(),
         }
     }
 
@@ -4208,7 +4333,7 @@ impl App {
         match platform {
             Platform::Gb => self.state.stretch_gb,
             Platform::Gbc => self.state.stretch_gbc,
-            Platform::Gba | Platform::Gbav => Stretch::Classic,
+            Platform::Gba | Platform::Gbav | Platform::Ps | Platform::Pico8 => Stretch::Classic,
             #[cfg(feature = "nds")]
             Platform::Nds => Stretch::Classic,
         }
@@ -4333,6 +4458,9 @@ impl App {
     }
 
     fn cycle_scale(&mut self, platform: Platform, right: bool) {
+        if platform.native() {
+            return;
+        }
         let choices = self.scale_choices(platform);
         let at = choices
             .iter()
@@ -4350,10 +4478,14 @@ impl App {
             Platform::Nds => self.state.scale_gba = to,
             Platform::Gb => self.state.scale_gb = to,
             Platform::Gbc => self.state.scale_gbc = to,
+            Platform::Ps | Platform::Pico8 => {}
         }
     }
 
     fn cycle_stretch(&mut self, platform: Platform, right: bool) {
+        if platform.native() {
+            return;
+        }
         let choices = self.stretch_choices(platform);
         let Some(at) = choices
             .iter()
@@ -4374,6 +4506,9 @@ impl App {
     }
 
     pub fn picture_fills(&self) -> bool {
+        if self.playing_platform().native() {
+            return false;
+        }
         match self.playing_platform().hardware() {
             Platform::Gba => self.picture().0 == Sizing::Panel && self.game_layout().panel,
             _ => self.video_mode == VideoMode::Stretch,
@@ -4404,6 +4539,30 @@ impl App {
 
     pub fn controls(&self) -> Controls {
         self.controls
+    }
+
+    pub fn input_test(&self) -> Option<&crate::input::test_screen::InputTest> {
+        self.input_test.as_ref()
+    }
+
+    fn start_input_test(&mut self) {
+        let selected = self.shelf().carts.get(self.shelf().index);
+        let core = selected.filter(|c| c.platform == Platform::Ps).map(|c| {
+            slot_store::core_for_platform(
+                self.root
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+                &c.stem,
+                Platform::Ps,
+                self.state.gb_core,
+            )
+        });
+        self.input_test = Some(crate::input::test_screen::InputTest::new(
+            self.controls,
+            self.shortcuts,
+            core,
+            self.ps_controller(),
+        ));
     }
 
     pub fn shortcuts(&self) -> ShortcutKeys {
@@ -4486,18 +4645,27 @@ impl App {
                 &self.shortcuts,
                 &self.carousel,
                 self.state.kid_mode,
+                self.playing_platform(),
             );
         }
-        crate::input::Table::new(&self.controls, &self.shortcuts, &self.carousel)
+        crate::input::Table::new(
+            &self.controls,
+            &self.shortcuts,
+            &self.carousel,
+            self.turbo(),
+            self.playing_platform(),
+        )
     }
 
     pub fn input_context(&self) -> slot_input::Context {
-        let overlaid = self.game_menu_open()
+        let overlaid = self.input_test.is_some()
+            || self.game_menu_open()
             || self.in_game_menu().is_some()
             || self.repair_prompt()
             || self.shutting_down();
         let shelf = matches!(self.phase, Phase::Shelf)
             && self.core_picker.is_none()
+            && self.game_removal.is_none()
             && !self.repair_prompt
             && self.reset_prompt.is_none()
             && self.studio.is_none()
@@ -4515,6 +4683,18 @@ impl App {
         }
         if let Some(s) = row.shortcut() {
             return self.shortcuts.get(s);
+        }
+        if row == QuickRow::ShelfForget
+            && self.on_collection().is_none()
+            && self.carousel.get(slot_store::CarouselAction::ForgetRecent)
+                == Binding::plain(Device::X)
+            && self
+                .binding_table()
+                .entries()
+                .iter()
+                .any(|e| e.action == Action::DeleteGame)
+        {
+            return None;
         }
         row.carousel_action().and_then(|a| self.carousel.get(a))
     }
@@ -4786,7 +4966,11 @@ impl App {
     }
 
     pub fn may_rewind(&self) -> bool {
-        self.state.rewind && !self.link_active()
+        self.records_rewind() && !self.link_active()
+    }
+
+    pub fn turbo(&self) -> bool {
+        !self.playing_platform().native()
     }
 
     pub fn records_rewind(&self) -> bool {
@@ -4794,7 +4978,12 @@ impl App {
         if self.playing_platform() == Platform::Nds {
             return false;
         }
-        self.state.rewind
+        let enabled = match self.playing_platform() {
+            Platform::Ps => self.state.rewind_ps,
+            Platform::Pico8 => false,
+            _ => self.state.rewind,
+        };
+        enabled && self.supports_states()
     }
 
     pub fn picture_rect(&self) -> [f32; 4] {
@@ -4805,7 +4994,11 @@ impl App {
     }
 
     pub fn may_load_state(&self) -> bool {
-        !self.link_active()
+        !self.link_active() && self.supports_states()
+    }
+
+    fn supports_states(&self) -> bool {
+        self.snapshot.as_ref().is_none_or(|s| s.supports_states())
     }
 
     pub fn may_fast_forward(&self) -> bool {
@@ -4906,8 +5099,15 @@ impl App {
         self.stock_power_owned = true;
     }
 
+    /// Leave volume to stock firmware and use live hardware brightness, not saved levels.
+    pub fn set_stock_controls_owned(&mut self) {
+        self.stock_controls_owned = true;
+    }
+
     pub fn set_power(&mut self, mut power: Power) {
-        power.set_backlight(self.state.brightness + 1);
+        if !self.stock_controls_owned {
+            power.set_backlight(self.state.brightness + 1);
+        }
         self.headphones = power.headphones();
         self.hud.set_headphones(self.headphones);
         let secs = power.now();
@@ -4979,7 +5179,28 @@ impl App {
     }
 
     pub fn left_stick_dpad(&self) -> bool {
-        self.left_stick && self.state.left_stick_dpad
+        self.input_test.is_none()
+            && self.left_stick
+            && self.state.left_stick_dpad
+            && (self.playing_platform() != Platform::Ps
+                || self.ps_controller() == slot_retro::Controller::Digital)
+    }
+
+    pub fn ps_controller(&self) -> slot_retro::Controller {
+        if self.state.ps_dualshock {
+            slot_retro::Controller::DualShock
+        } else {
+            slot_retro::Controller::Digital
+        }
+    }
+
+    pub fn set_disc_info(&mut self, count: u32, selected: u32) {
+        self.ps_discs = count;
+        self.ps_disc = selected;
+    }
+
+    pub fn take_disc(&mut self) -> Option<u32> {
+        self.disc_pending.take()
     }
 
     pub fn ff_speed(&self) -> u8 {
@@ -5013,6 +5234,7 @@ impl App {
             Platform::Nds => Shader::Off,
             Platform::Gb => self.state.shader_gb,
             Platform::Gbc => self.state.shader_gbc,
+            Platform::Ps | Platform::Pico8 => Shader::Off,
         }
     }
 
@@ -5043,6 +5265,7 @@ impl App {
             Platform::Nds => false,
             Platform::Gb => self.state.colour_correction_gb,
             Platform::Gbc => self.state.colour_correction_gbc,
+            Platform::Ps | Platform::Pico8 => false,
         }
     }
 
@@ -5053,6 +5276,7 @@ impl App {
             Platform::Nds => Blending::Off,
             Platform::Gb => self.state.blending_gb,
             Platform::Gbc => self.state.blending_gbc,
+            Platform::Ps | Platform::Pico8 => Blending::Off,
         }
     }
 
@@ -6217,6 +6441,9 @@ impl App {
         if self.forget_prompt {
             return self.forget_input(action);
         }
+        if self.game_removal.is_some() {
+            return self.game_removal_input(action);
+        }
         if self.keyboard.is_some() {
             return self.keyboard_input(action);
         }
@@ -6318,7 +6545,7 @@ impl App {
                 {
                     self.open_removing(now)
                 }
-                Action::ForgetRecent
+                Action::ForgetRecent | Action::DeleteGame
                     if self.edit.is_none()
                         && self.core_picker.is_none()
                         && self.studio.is_none()
@@ -6339,6 +6566,7 @@ impl App {
                 Action::PreviousCollection => self.flip_stack(-1),
                 Action::NextCollection => self.flip_stack(1),
                 Action::Favorite => self.toggle_favorite(),
+                Action::DeleteGame => self.open_game_removal(),
                 Action::ForgetRecent if self.shelf_at == RECENTS_AT => self.forget_recent(),
                 Action::GbaDown(Btn::Up) => self.jump_letter(-1),
                 Action::GbaDown(Btn::Down) => self.jump_letter(1),
@@ -6431,6 +6659,9 @@ impl App {
     }
 
     fn quick_menu_input(&mut self, row: QuickRow, action: Action) {
+        if row == QuickRow::InputTest && action == Action::GbaDown(Btn::A) {
+            return self.start_input_test();
+        }
         if self.stock_power_owned {
             match (row, action) {
                 (QuickRow::DeviceRestart, Action::GbaDown(Btn::A)) => {
@@ -6628,6 +6859,7 @@ impl App {
 
     fn open_quick_row(&mut self, row: QuickRow) {
         match row {
+            QuickRow::Performance => self.change_setting(row, true),
             QuickRow::Server | QuickRow::Romm | QuickRow::FetchArt if !self.wifi_up() => {
                 self.set_update(Some(UpdateState::Notice(NetNotice::NoNetwork)));
             }
@@ -6689,11 +6921,15 @@ impl App {
             QuickRow::RommStatus | QuickRow::RommPairedServer => {}
             QuickRow::Screen
             | QuickRow::ScreenGeneral
+            | QuickRow::Developer
+            | QuickRow::PlayDeveloper
             | QuickRow::Game
             | QuickRow::DeviceSettings
             | QuickRow::ScreenGba
             | QuickRow::ScreenGbc
             | QuickRow::ScreenGb
+            | QuickRow::ScreenPs
+            | QuickRow::ScreenPico8
             | QuickRow::Shortcuts
             | QuickRow::General
             | QuickRow::System
@@ -6761,6 +6997,8 @@ impl App {
             | QuickRow::GbcOverlay
             | QuickRow::Overlay
             | QuickRow::GbaBezel
+            | QuickRow::PsBezel
+            | QuickRow::Pico8Bezel
             | QuickRow::GbaScale
             | QuickRow::GbScale
             | QuickRow::GbcScale
@@ -6792,6 +7030,12 @@ impl App {
             | QuickRow::GameR
             | QuickRow::GameTurboA
             | QuickRow::GameTurboB
+            | QuickRow::GameX
+            | QuickRow::GameY
+            | QuickRow::GameL2
+            | QuickRow::GameR2
+            | QuickRow::PsController
+            | QuickRow::PsDisc
             | QuickRow::ScSave
             | QuickRow::ScLoad
             | QuickRow::ScScreenshot
@@ -6814,11 +7058,41 @@ impl App {
             | QuickRow::DeviceRestart
             | QuickRow::DeviceShutdown
             | QuickRow::DeviceLeds
+            | QuickRow::InputTest
             | QuickRow::LidOff => {}
         }
     }
 
     fn change_setting(&mut self, row: QuickRow, right: bool) {
+        if row == QuickRow::Performance {
+            self.performance = !self.performance;
+            return;
+        }
+        if row == QuickRow::PsDisc {
+            if self.playing_platform() == Platform::Ps && self.ps_discs > 1 {
+                self.disc_pending = Some(if right {
+                    (self.ps_disc + 1) % self.ps_discs
+                } else {
+                    (self.ps_disc + self.ps_discs - 1) % self.ps_discs
+                });
+            }
+            return;
+        }
+        if matches!(
+            row,
+            QuickRow::ResumeInsert | QuickRow::ResumePowerOn | QuickRow::Rewind
+        ) && !self.supports_states()
+        {
+            return self.refuse();
+        }
+        if row == QuickRow::Rewind && self.playing_platform() == Platform::Pico8 {
+            return self.refuse();
+        }
+        if row == QuickRow::Rewind && self.playing_platform() == Platform::Ps {
+            self.state.rewind_ps = !self.state.rewind_ps;
+            self.persist();
+            return;
+        }
         match row {
             QuickRow::RommProtocol => {
                 self.romm.protocol = match self.romm.protocol {
@@ -6918,11 +7192,20 @@ impl App {
             self.persist();
             return;
         }
-        if let QuickRow::GbaBezel | QuickRow::GbBezel | QuickRow::GbcBezel = row {
+        if let QuickRow::GbaBezel
+        | QuickRow::GbBezel
+        | QuickRow::GbcBezel
+        | QuickRow::PsBezel
+        | QuickRow::Pico8Bezel
+        | QuickRow::Bezel = row
+        {
             let platform = match row {
                 QuickRow::GbaBezel => Platform::Gba,
                 QuickRow::GbBezel => Platform::Gb,
-                _ => Platform::Gbc,
+                QuickRow::GbcBezel => Platform::Gbc,
+                QuickRow::PsBezel => Platform::Ps,
+                QuickRow::Pico8Bezel => Platform::Pico8,
+                _ => self.playing_platform(),
             };
             self.cycle_bezel(platform, right);
             self.persist();
@@ -6979,6 +7262,7 @@ impl App {
         let gba_shaders = self.gba_shaders();
         let s = &mut self.state;
         match row {
+            QuickRow::PsController => s.ps_dualshock = !s.ps_dualshock,
             QuickRow::FastForward => {
                 let to = ff_next(s.ff_speed, right);
                 if to == s.ff_speed {
@@ -7037,7 +7321,8 @@ impl App {
             QuickRow::Theme => s.appearance = s.appearance.toggle(),
             QuickRow::BatteryDisplay => s.battery_display = s.battery_display.step(right),
             QuickRow::WallpaperTint => s.wallpaper_tint = s.wallpaper_tint.step(right),
-            QuickRow::ScreenGeneral
+            QuickRow::Performance
+            | QuickRow::ScreenGeneral
             | QuickRow::Brightness
             | QuickRow::BlueLight
             | QuickRow::Saturation
@@ -7058,6 +7343,7 @@ impl App {
             | QuickRow::DeviceRestart
             | QuickRow::DeviceShutdown
             | QuickRow::DeviceLeds
+            | QuickRow::InputTest
             | QuickRow::Screen
             | QuickRow::Game
             | QuickRow::Resume
@@ -7078,6 +7364,12 @@ impl App {
             | QuickRow::ScreenGba
             | QuickRow::ScreenGbc
             | QuickRow::ScreenGb
+            | QuickRow::Developer
+            | QuickRow::PlayDeveloper
+            | QuickRow::ScreenPs
+            | QuickRow::ScreenPico8
+            | QuickRow::PsBezel
+            | QuickRow::Pico8Bezel
             | QuickRow::GbBezel
             | QuickRow::GbcBezel
             | QuickRow::GbaOverlay
@@ -7116,6 +7408,11 @@ impl App {
             | QuickRow::GameR
             | QuickRow::GameTurboA
             | QuickRow::GameTurboB
+            | QuickRow::GameX
+            | QuickRow::GameY
+            | QuickRow::GameL2
+            | QuickRow::GameR2
+            | QuickRow::PsDisc
             | QuickRow::ScSave
             | QuickRow::ScLoad
             | QuickRow::ScScreenshot
@@ -7170,6 +7467,9 @@ impl App {
     }
 
     fn step_shader(&mut self, right: bool) {
+        if self.playing_platform().native() {
+            return;
+        }
         if !matches!(self.phase, Phase::Inserting { .. } | Phase::Playing { .. }) {
             return;
         }
@@ -7180,6 +7480,7 @@ impl App {
             Platform::Nds => (&mut self.state.shader_gba, gba_shaders),
             Platform::Gb => (&mut self.state.shader_gb, &Shader::GB[..]),
             Platform::Gbc => (&mut self.state.shader_gbc, &Shader::GB[..]),
+            Platform::Ps | Platform::Pico8 => return,
         };
         *shader = shader.step(choices, right);
         let said = match *shader {
@@ -7195,6 +7496,14 @@ impl App {
     }
 
     fn adjust(&mut self, action: Action) -> bool {
+        if self.stock_controls_owned
+            && matches!(
+                action,
+                Action::VolumeUp | Action::VolumeDown | Action::MuteToggle
+            )
+        {
+            return true;
+        }
         if action == Action::MuteToggle {
             self.mute_toggle();
             return true;
@@ -7235,6 +7544,7 @@ impl App {
                 Platform::Nds => return true,
                 Platform::Gb => QuickRow::GbColourCorrection,
                 Platform::Gbc => QuickRow::GbcColourCorrection,
+                Platform::Ps | Platform::Pico8 => return true,
             };
             self.change_setting(row, true);
             let said = match self.colour_correction() {
@@ -7250,6 +7560,9 @@ impl App {
         }
         if let Action::BrightnessUp | Action::BrightnessDown = action {
             self.step_brightness(action == Action::BrightnessUp);
+            if self.quick_value(QuickRow::Brightness) == Some(QuickValue::Unavailable) {
+                return true;
+            }
             let now = self.now();
             let muted = self.muted();
             self.hud
@@ -7278,6 +7591,21 @@ impl App {
     }
 
     fn step_brightness(&mut self, brighter: bool) {
+        if self.stock_controls_owned {
+            if let Some(power) = &mut self.power {
+                if let Some(step) = power.backlight_step() {
+                    let to = if brighter {
+                        step.saturating_add(1).clamp(1, 10)
+                    } else {
+                        step.saturating_sub(1).max(1)
+                    };
+                    if to != step {
+                        power.set_backlight(to);
+                    }
+                }
+            }
+            return;
+        }
         let s = &self.state;
         let dim = match brighter {
             true => s.dim.saturating_sub(1),
@@ -7383,10 +7711,22 @@ impl App {
     }
 
     pub fn dim(&self) -> u8 {
-        self.state.dim
+        if self.stock_controls_owned {
+            0
+        } else {
+            self.state.dim
+        }
     }
 
     pub fn brightness_level(&self) -> u8 {
+        if self.stock_controls_owned {
+            return self
+                .power
+                .as_ref()
+                .and_then(Power::backlight_step)
+                .unwrap_or(1)
+                .saturating_sub(1);
+        }
         DIM_MAX - self.state.dim.min(DIM_MAX) + self.state.brightness
     }
 
@@ -7415,7 +7755,9 @@ impl App {
     }
 
     pub fn muted(&self) -> bool {
-        if self.headphones {
+        if self.stock_controls_owned {
+            false
+        } else if self.headphones {
             self.state.muted_hp
         } else {
             self.state.muted
@@ -7431,7 +7773,9 @@ impl App {
     }
 
     pub fn output_volume(&self) -> u8 {
-        if self.muted() {
+        if self.stock_controls_owned {
+            VOLUME_MAX
+        } else if self.muted() {
             0
         } else {
             self.level()
@@ -7688,10 +8032,13 @@ impl App {
     }
 
     pub fn game_bezel_size(&self) -> (u32, u32) {
-        let c = self.canvas();
-        match slot_gfx::framed(self.panel) {
-            true => (c.w as u32, c.h as u32),
-            false => (OUT_W, OUT_H),
+        if self.playing_platform().native() || slot_gfx::wide(self.panel) {
+            self.panel
+        } else if slot_gfx::framed(self.panel) {
+            let c = self.canvas();
+            (c.w as u32, c.h as u32)
+        } else {
+            (OUT_W, OUT_H)
         }
     }
 
@@ -8017,6 +8364,91 @@ impl App {
         self.persist();
     }
 
+    fn open_game_removal(&mut self) {
+        let Some(cart) = self.shelf().carts.get(self.shelf().index).cloned() else {
+            return;
+        };
+        self.play_held = None;
+        self.held_dir = None;
+        self.shelf_mut().release_left();
+        self.shelf_mut().release_right();
+        self.game_removal = Some(GameRemoval {
+            cart,
+            confirm: false,
+            error: None,
+        });
+    }
+
+    fn game_removal_input(&mut self, action: Action) {
+        let prompt = self.game_removal.as_mut().unwrap();
+        match action {
+            Action::GbaDown(Btn::B) | Action::QuickMenu => self.game_removal = None,
+            Action::GbaDown(Btn::Left) => prompt.confirm = false,
+            Action::GbaDown(Btn::Right) => prompt.confirm = true,
+            Action::GbaDown(Btn::A) if !prompt.confirm => self.game_removal = None,
+            Action::GbaDown(Btn::A) => {
+                let cart = prompt.cart.clone();
+                let result = self
+                    .root
+                    .as_ref()
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "Library is unavailable")
+                    })
+                    .and_then(|root| slot_store::remove_game(root, &cart));
+                match result {
+                    Ok(()) => {
+                        self.game_removal = None;
+                        if let Some(carts) = self.root.as_ref().and_then(|r| scan(r).ok()) {
+                            self.adopt_rescan(carts, false);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("slot: game deletion refused: {error}");
+                        let prompt = self.game_removal.as_mut().unwrap();
+                        prompt.confirm = false;
+                        prompt.error = Some(match error.kind() {
+                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+                                "Shared or unsafe file. Nothing was removed.".into()
+                            }
+                            _ => "File unavailable or not writable. Nothing was removed.".into(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn game_removal_lines(&self) -> Option<Vec<String>> {
+        let prompt = self.game_removal.as_ref()?;
+        let path = prompt.cart.rom.strip_prefix(self.root.as_ref()?).ok()?;
+        let mut lines = vec![
+            "Delete this game?".into(),
+            "Remove only:".into(),
+            path.display().to_string(),
+        ];
+        lines.extend([
+            "Keep saves, cards, states, config and art.".into(),
+            "Keep all referenced discs and tracks.".into(),
+        ]);
+        if let Some(error) = &prompt.error {
+            lines.push(format!("Not deleted: {error}"));
+        }
+        lines.push(
+            if prompt.confirm {
+                "Cancel     > Delete <"
+            } else {
+                "> Cancel <     Delete"
+            }
+            .into(),
+        );
+        Some(lines)
+    }
+
+    pub fn set_game_removal_faces(&mut self, faces: Vec<(TexId, u32, u32)>) {
+        self.game_removal_faces = faces;
+    }
+
     fn forget_recent(&mut self) {
         let Some(cart) = self.shelf().carts.get(self.shelf().index) else {
             return;
@@ -8119,12 +8551,24 @@ impl App {
     }
 
     pub fn on_core_failed(&mut self) {
+        if self.playing_platform().native() {
+            self.hud.toast(Toast::GameFailed, self.now());
+        }
         let caught = self.seat();
         let Phase::Inserting { cart, .. } = &mut self.phase else {
             return;
         };
         let cart = std::mem::take(cart);
         self.refuse_out(cart, caught);
+    }
+
+    pub fn on_core_unavailable(&mut self) {
+        self.on_core_failed();
+        self.hud.toast(Toast::CoreUnavailable, self.now());
+    }
+
+    pub fn disc_change_failed(&mut self) {
+        self.hud.toast(Toast::DiscFailed, self.now());
     }
 
     fn refuse_out(&mut self, cart: String, caught: f32) {
@@ -8576,6 +9020,9 @@ impl App {
         if self.forget_prompt {
             return self.draw_prompt(&self.forget_faces, out);
         }
+        if self.game_removal.is_some() {
+            return self.draw_prompt(&self.game_removal_faces, out);
+        }
         if self.delete_prompt {
             return match self.shot_viewer {
                 Some(_) => {
@@ -8627,6 +9074,8 @@ impl App {
                     gba_bezel: self.quick_bezel_faces[bezel_slot(Platform::Gba)],
                     gb_bezel: self.quick_bezel_faces[bezel_slot(Platform::Gb)],
                     gbc_bezel: self.quick_bezel_faces[bezel_slot(Platform::Gbc)],
+                    ps_bezel: self.quick_bezel_faces[bezel_slot(Platform::Ps)],
+                    pico8_bezel: self.quick_bezel_faces[bezel_slot(Platform::Pico8)],
                     bezel: None,
                     gba_overlay: self.quick_overlay_faces[overlay_slot(Platform::Gba)],
                     gb_overlay: self.quick_overlay_faces[overlay_slot(Platform::Gb)],
@@ -8852,6 +9301,8 @@ impl App {
                 gba_bezel: None,
                 gb_bezel: None,
                 gbc_bezel: None,
+                ps_bezel: None,
+                pico8_bezel: None,
                 bezel: self.quick_bezel_faces[bezel_slot(self.playing_platform())],
                 gba_overlay: None,
                 gb_overlay: None,
@@ -8926,7 +9377,10 @@ impl App {
 
     fn table_panel(&self) -> bool {
         let c = self.canvas();
-        (c.w as u32, c.h as u32) != (OUT_W, OUT_H) && !slot_gfx::framed(self.panel)
+        !self.playing_platform().native()
+            && !slot_gfx::wide(self.panel)
+            && (c.w as u32, c.h as u32) != (OUT_W, OUT_H)
+            && !slot_gfx::framed(self.panel)
     }
 
     fn draw_menu_footer(&self, out: &mut Vec<Draw>) {
@@ -11004,11 +11458,15 @@ impl App {
             return;
         };
         let began = std::time::Instant::now();
-        let (state, sav) = match snapshot.state() {
-            Some(state) => trusted_write(snapshot.as_ref(), state, "eject"),
-            None => {
-                eprintln!("slot: eject: the core gave up no state");
-                (None, None)
+        let (state, sav) = if !snapshot.supports_states() {
+            (None, trusted_sav(snapshot.as_ref(), "eject"))
+        } else {
+            match snapshot.state() {
+                Some(state) => trusted_write(snapshot.as_ref(), state, "eject"),
+                None => {
+                    eprintln!("slot: eject: the core gave up no state");
+                    (None, None)
+                }
             }
         };
         let got = began.elapsed();
@@ -11099,6 +11557,7 @@ impl App {
         self.core_picker = None;
         self.keyboard = None;
         self.forget_prompt = false;
+        self.game_removal = None;
         self.shot_wanted = false;
         if matches!(self.phase, Phase::Doze { .. }) {
             return;
@@ -11197,7 +11656,10 @@ impl App {
         let seat =
             slot_store::core_for_platform(&root, &cart.stem, cart.platform, self.state.gb_core);
         let now = self.now();
-        let mut picker = CorePicker::open(Core::pair(cart.platform), seat, now);
+        let Some(pair) = Core::pair(cart.platform) else {
+            return;
+        };
+        let mut picker = CorePicker::open(pair, seat, now);
         if self.core_faces_ready() {
             picker.start(now);
         }
@@ -11350,7 +11812,8 @@ impl App {
             self.studio_opened = self.now();
             self.studio_marker = None;
             use slot_ui::house_label::LabelTag;
-            let mut studio = crate::studio::Studio::new(cart, wifi);
+            let local = cart.platform == Platform::Pico8;
+            let mut studio = crate::studio::Studio::new(cart, wifi || local);
             studio.marker_below =
                 crate::studio_view::marker_rest(self.canvas().w, &studio.cart).deg != 0.0;
             let tag = self.root.as_deref().and_then(|root| {
@@ -11375,7 +11838,7 @@ impl App {
             self.play_held = None;
             self.studio_fetched = false;
             self.studio_applied = false;
-            if wifi {
+            if wifi || local {
                 self.fetch_studio_art();
             }
         }
@@ -11387,7 +11850,9 @@ impl App {
         };
         self.studio_fetched = true;
         self.art_pending += 1;
-        self.hold_wifi();
+        if cart.platform != Platform::Pico8 {
+            self.hold_wifi();
+        }
         self.art_jobs.ask(ArtJob::StudioFetch(cart));
     }
 
@@ -12908,9 +13373,18 @@ impl App {
             (Some(FetchArt::Choice { pick, .. }), Btn::A) => {
                 let kind = *pick;
                 self.art_pending += 1;
-                self.hold_wifi();
+                let local_only = self.root.as_deref().is_some_and(|root| {
+                    crate::art::rom::missing_art(root)
+                        .iter()
+                        .all(|c| c.platform == Platform::Pico8)
+                });
+                if !local_only {
+                    self.hold_wifi();
+                }
                 self.art_jobs.ask(ArtJob::FetchMissing(kind));
-                self.fetch_art = Some(FetchArt::Running(ArtRun::new(kind)));
+                let mut run = ArtRun::new(kind);
+                run.local_only = local_only;
+                self.fetch_art = Some(FetchArt::Running(run));
             }
             (Some(FetchArt::Choice { .. }), Btn::B) => self.fetch_art = None,
             (Some(FetchArt::Running(_)), Btn::B) => self.cancel_fetch_art(),
@@ -13021,6 +13495,8 @@ impl App {
                 carts(*missing, "has no art", "have no art"),
                 "Real Label".into(),
                 "Logo Only".into(),
+                "PICO-8: local labels, no Wi-Fi needed".into(),
+                "Online: GB/GBC/GBA. PS1: upload PNG".into(),
             ],
             Some(FetchArt::Running(run)) if run.boxes => match (run.stopping, run.counted) {
                 (true, _) => vec!["Stopping".into()],
@@ -13042,6 +13518,7 @@ impl App {
                     format!("{} of {}", scene.number, run.total.max(scene.number)),
                 ],
                 None if run.stopping => vec!["Stopping".into()],
+                None if run.local_only => vec!["Reading Cartridge Labels".into()],
                 None if !run.counted && !self.wifi_up() => vec!["Connecting to Wi-Fi".into()],
                 None => vec!["Fetching Art".into()],
             },
@@ -13121,6 +13598,8 @@ impl App {
             Some(FetchArt::Choice { pick, .. }) => {
                 self.draw_fetch_text(0, mid, 26.0, out);
                 self.draw_fetch_choice(*pick, out);
+                self.draw_fetch_text(4, mid, 370.0, out);
+                self.draw_fetch_text(5, mid, 394.0, out);
                 0
             }
             Some(FetchArt::Running(run)) => {
@@ -13613,7 +14092,7 @@ impl App {
         }
         match rescan {
             Some(rescan) => {
-                self.adopt_rescan(rescan.carts);
+                self.adopt_rescan(rescan.carts, true);
                 if !hurried {
                     self.stale_labels = rescan.stale;
                 }
@@ -13663,9 +14142,9 @@ impl App {
         self.restock_collections();
     }
 
-    fn adopt_rescan(&mut self, carts: Vec<Cart>) {
+    fn adopt_rescan(&mut self, carts: Vec<Cart>, prune_gifts: bool) {
         retain_headers(&carts);
-        if let Some(root) = self.root.clone() {
+        if let Some(root) = self.root.clone().filter(|_| prune_gifts) {
             self.gifts.retain_games(&root, &carts);
             self.collection_pngs = crate::wallpaper::collection_list(&root);
         }
@@ -13935,11 +14414,14 @@ impl App {
         self.library_request += 1;
         self.library = crate::romm::api::Library::default();
         self.library_busy = true;
+        self.library_progress = None;
         self.library_status = "Loading".into();
         self.phase = Phase::RommLibrary { row: 0 };
         self.romm_jobs.ask(RommJob::Library {
             conf: self.romm.clone(),
-            slug: ["gb", "gbc", "gba"][self.library_platform].into(),
+            slug: crate::romm::install::TARGETS[self.library_platform]
+                .slug
+                .into(),
             offset: self.library_offset,
             request: self.library_request,
         });
@@ -13948,6 +14430,7 @@ impl App {
     fn leave_library(&mut self) {
         self.library_request += 1;
         self.library_busy = false;
+        self.library_progress = None;
         self.romm_jobs.ask(RommJob::Stop);
         self.phase = Phase::QuickMenu {
             row: QuickRow::RommLibrary,
@@ -13969,12 +14452,13 @@ impl App {
         let rows = 1 + n + usize::from(self.library_offset > 0) + usize::from(self.library.more);
         match action {
             Action::GbaDown(Btn::Left | Btn::Right) => {
+                let count = crate::romm::install::TARGETS.len();
                 let step = if action == Action::GbaDown(Btn::Left) {
-                    2
+                    count - 1
                 } else {
                     1
                 };
-                self.library_platform = (self.library_platform + step) % 3;
+                self.library_platform = (self.library_platform + step) % count;
                 self.library_offset = 0;
                 self.load_library();
             }
@@ -14000,6 +14484,10 @@ impl App {
                 self.library_request += 1;
                 self.library_busy = true;
                 self.library_status = "Downloading; B: cancel".into();
+                self.library_progress = Some(crate::romm::api::DownloadProgress::Downloading {
+                    bytes: 0,
+                    total: None,
+                });
                 self.romm_jobs.ask(RommJob::Download {
                     conf: self.romm.clone(),
                     install: rom.install(),
@@ -14093,7 +14581,7 @@ impl App {
         }
         if !matches!(self.phase, Phase::Unwrap { .. }) {
             if let Some(carts) = self.romm_carts.take() {
-                self.adopt_rescan(carts);
+                self.adopt_rescan(carts, true);
             }
         }
         if !self.romm.paired() || !self.wifi_up() {
@@ -14263,21 +14751,44 @@ impl App {
                         Err(_) => self.library_status = "Could not load; A: retry".into(),
                     }
                 }
+                RommEvent::Progress { request, progress }
+                    if request == self.library_request
+                        && self.library_busy
+                        && matches!(self.phase, Phase::RommLibrary { .. }) =>
+                {
+                    self.library_status = match progress {
+                        crate::romm::api::DownloadProgress::Downloading { .. } => {
+                            "Downloading; B: cancel"
+                        }
+                        crate::romm::api::DownloadProgress::Installing => "Installing; B: cancel",
+                    }
+                    .into();
+                    self.library_progress = Some(progress);
+                }
                 RommEvent::Download { request, result }
                     if request == self.library_request
                         && matches!(self.phase, Phase::RommLibrary { .. }) =>
                 {
                     self.library_busy = false;
+                    self.library_progress = None;
                     self.library_status = match result {
                         Ok(done) => match done.outcome {
+                            crate::romm::Outcome::Done if done.platform.is_none() => {
+                                "Downloaded; core support pending".into()
+                            }
                             crate::romm::Outcome::Done => "Installed".into(),
                             crate::romm::Outcome::AlreadyInstalled => "Already installed".into(),
-                            crate::romm::Outcome::Failed(reason) => reason,
+                            crate::romm::Outcome::Failed(reason) => format!("Error: {reason}"),
                         },
-                        Err(_) => "Download stopped; A: retry".into(),
+                        Err(crate::romm::install::Stopped::Cancelled) => {
+                            "Cancelled; A: retry".into()
+                        }
+                        Err(_) => "Download failed; A: retry".into(),
                     };
                 }
-                RommEvent::Library { .. } | RommEvent::Download { .. } => {}
+                RommEvent::Library { .. }
+                | RommEvent::Download { .. }
+                | RommEvent::Progress { .. } => {}
                 RommEvent::Paired { token, device_id } => {
                     self.romm.token = Some(token);
                     self.romm.device_id = Some(device_id);
@@ -14584,7 +15095,7 @@ impl App {
                 let mut lines = vec![line(
                     format!(
                         "{} Library (Left/Right)",
-                        ["GB", "GBC", "GBA"][self.library_platform]
+                        crate::romm::install::TARGETS[self.library_platform].label
                     ),
                     None,
                 )];
@@ -14602,6 +15113,26 @@ impl App {
                 }
                 if self.library_status != "A: download" {
                     lines.insert(row + 1, line(self.library_status.clone(), None));
+                }
+                if let Some(crate::romm::api::DownloadProgress::Downloading { bytes, total }) =
+                    self.library_progress
+                {
+                    let size = |n: u64| {
+                        if n >= 1024 * 1024 {
+                            format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+                        } else {
+                            format!("{n} B")
+                        }
+                    };
+                    let detail = match total.filter(|&n| n > 0) {
+                        Some(total) => {
+                            let percent = u128::from(bytes) * 100 / u128::from(total);
+                            lines[row + 1].value = Some(format!("{percent}%"));
+                            format!("{} / {}", size(bytes), size(total))
+                        }
+                        None => format!("{} received; total unknown", size(bytes)),
+                    };
+                    lines.insert(row + 2, line(detail, None));
                 }
                 Some(NetScreen {
                     lines,
@@ -14951,7 +15482,8 @@ impl App {
         self.hold_wifi();
         self.update_jobs.ask(UpdateJob::Install(r.clone()));
         self.update_busy = true;
-        let mut picker = CorePicker::open(Core::pair(Platform::Gba), Core::Mgba, self.now());
+        let mut picker =
+            CorePicker::open(Core::pair(Platform::Gba).unwrap(), Core::Mgba, self.now());
         picker.start(self.now());
         self.update_picker = Some(picker);
         self.update_seat_at = None;
@@ -15768,7 +16300,7 @@ impl App {
         else {
             return;
         };
-        let (state, sav, what) = if resume {
+        let (state, sav, what) = if resume && snapshot.supports_states() {
             let Some(state) = snapshot.state() else {
                 eprintln!("slot: autosave: the core gave up no state");
                 return;
@@ -15815,11 +16347,15 @@ impl App {
         else {
             return;
         };
-        let Some(state) = snapshot.state() else {
-            eprintln!("slot: flush: the core gave up no state");
-            return;
+        let (state, sav) = if snapshot.supports_states() {
+            let Some(state) = snapshot.state() else {
+                eprintln!("slot: flush: the core gave up no state");
+                return;
+            };
+            trusted_write(snapshot.as_ref(), state, "flush")
+        } else {
+            (None, trusted_sav(snapshot.as_ref(), "flush"))
         };
-        let (state, sav) = trusted_write(snapshot.as_ref(), state, "flush");
         let written = persist::flush(
             root,
             self.platform,
@@ -16179,13 +16715,16 @@ impl App {
     }
 
     fn reset_game(&mut self) {
-        if !self.may_load_state() {
+        if self.link_active() {
             return self.refuse();
         }
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let prior = snapshot.state();
+        let prior = snapshot
+            .supports_states()
+            .then(|| snapshot.state())
+            .flatten();
         snapshot.reset();
         self.hud.toast(Toast::GameReset, self.now());
         if let Some(prior) = prior {
@@ -16246,6 +16785,9 @@ impl App {
     }
 
     fn save_state(&mut self) {
+        if !self.supports_states() {
+            return self.refuse();
+        }
         let (Some(ring), Some(snapshot)) = (self.ring(), &self.snapshot) else {
             return;
         };
@@ -16646,6 +17188,8 @@ pub fn overlay_slot(platform: Platform) -> usize {
         Platform::Gba | Platform::Gbav => 0,
         Platform::Gb => 1,
         Platform::Gbc => 2,
+        Platform::Ps => 4,
+        Platform::Pico8 => 5,
         #[cfg(feature = "nds")]
         Platform::Nds => 3,
     }
@@ -16654,6 +17198,8 @@ pub fn overlay_slot(platform: Platform) -> usize {
 fn bezel_slot(platform: Platform) -> usize {
     match platform {
         Platform::Gba | Platform::Gbav => 0,
+        Platform::Ps => 3,
+        Platform::Pico8 => 4,
         #[cfg(feature = "nds")]
         Platform::Nds => 0,
         Platform::Gb => 1,
